@@ -1,0 +1,25 @@
+{
+  "name": "SaralHisab — Free Accounting & Billing",
+  "short_name": "SaralHisab",
+  "description": "Free offline-ready business billing, khata, stock, GST invoices, and Tally Pro accounting.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f4f6f9",
+  "theme_color": "#1d4ed8",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

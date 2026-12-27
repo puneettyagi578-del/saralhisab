@@ -1,0 +1,593 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>SaralHisab Test Suite</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 900px; margin: 24px auto; padding: 0 16px; }
+    .pass { color: #15803d; font-weight: 600; }
+    .fail { color: #b91c1c; font-weight: 700; }
+    pre { background: #f8fafc; border: 1px solid #e2e8f0; padding: 12px; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <h1>SaralHisab Automated Verification</h1>
+  <div id="summary">Running...</div>
+  <ul id="results"></ul>
+
+  <script src="js/utils.js"></script>
+  <script src="js/db.js"></script>
+  <script src="js/accounting.js"></script>
+  <script src="js/demo.js"></script>
+  <script src="js/print.js"></script>
+  <script src="js/modals.js"></script>
+  <script>
+    (function () {
+      'use strict';
+      var U = window.SaralUtils;
+      var DB = window.SaralDB;
+      var A = window.SaralAccounting;
+      var D = window.SaralDemo;
+      var P = window.SaralPrint;
+
+      var passed = 0;
+      var failed = 0;
+      var listEl = document.getElementById('results');
+
+      window.addEventListener('error', function (e) {
+        var li = document.createElement('li');
+        li.className = 'fail';
+        li.textContent = 'UNCAUGHT ERROR: ' + e.message + ' @ ' + e.filename + ':' + e.lineno;
+        listEl.appendChild(li);
+      });
+
+      function test(name, fn) {
+        var li = document.createElement('li');
+        try {
+          fn();
+          passed++;
+          li.className = 'pass';
+          li.textContent = 'PASS: ' + name;
+        } catch (err) {
+          failed++;
+          li.className = 'fail';
+          li.textContent = 'FAIL: ' + name + ' -> ' + (err && err.message ? err.message : err);
+        }
+        listEl.appendChild(li);
+      }
+
+      function assertEq(actual, expected, msg) {
+        if (actual !== expected) {
+          throw new Error((msg || 'Mismatch') + ' | expected=' + JSON.stringify(expected) + ', actual=' + JSON.stringify(actual));
+        }
+      }
+
+      function assertTrue(cond, msg) {
+        if (!cond) throw new Error(msg || 'Assertion failed');
+      }
+
+      test('Utils: toPaise avoids float drift', function () {
+        assertEq(U.toPaise('19.99'), 1999);
+        assertEq(U.toPaise(0.1) + U.toPaise(0.2), 30);
+        assertEq(U.toPaise('1,25,450.50'), 12545050);
+      });
+
+      test('Utils: amountInWordsINR Indian numbering', function () {
+        assertEq(
+          U.amountInWordsINR(12545050),
+          'Rupees One Lakh Twenty Five Thousand Four Hundred Fifty and Fifty Paise Only'
+        );
+        assertEq(U.amountInWordsINR(0), 'Rupees Zero Only');
+      });
+
+      test('Utils: escapeHtml blocks XSS payloads', function () {
+        var escaped = U.escapeHtml('<script>alert("x")<\/script>');
+        assertTrue(escaped.indexOf('<script>') === -1, 'Script tag must be escaped');
+      });
+
+      test('Accounting: Normal & GST invoice calculation (CGST/SGST vs IGST + extra discount)', function () {
+        var normal = A.calculateInvoiceTotals([
+          { name: 'Item A', qty: 2, ratePaise: 15000, discountPct: 10, gstRate: 18 }
+        ], { isGst: false, extraDiscountPaise: 2000 });
+        // 2 * 150 = 300; 10% disc = 270; extra 20 = 250
+        assertEq(normal.subtotalPaise, 25000);
+        assertEq(normal.taxTotalPaise, 0);
+        assertEq(normal.grandTotalPaise, 25000);
+
+        var cgstSgst = A.calculateInvoiceTotals([
+          { name: 'Item B', qty: 1, ratePaise: 10000, discountPct: 0, gstRate: 18 },
+          { name: 'Item C', qty: 1, ratePaise: 10000, discountPct: 0, gstRate: 12 }
+        ], { isGst: true, gstMode: 'cgst_sgst', extraDiscountPaise: 2000 });
+        // Each 100 -> 10% off proportionally -> 90 each
+        assertEq(cgstSgst.subtotalPaise, 18000);
+        assertEq(cgstSgst.cgstTotalPaise, cgstSgst.sgstTotalPaise, 'CGST must equal SGST');
+        assertEq(cgstSgst.cgstTotalPaise, 810 + 540);
+        assertEq(cgstSgst.igstTotalPaise, 0);
+        assertEq(cgstSgst.grandTotalPaise, 18000 + 2700);
+
+        var igst = A.calculateInvoiceTotals([
+          { name: 'Item B', qty: 1, ratePaise: 10000, discountPct: 0, gstRate: 18 }
+        ], { isGst: true, gstMode: 'igst', extraDiscountPaise: 0 });
+        assertEq(igst.igstTotalPaise, 1800);
+        assertEq(igst.cgstTotalPaise, 0);
+        assertEq(igst.grandTotalPaise, 11800);
+      });
+
+      test('Accounting: Demo dataset balances completely (Balance Sheet & Trial Balance)', function () {
+        var demo = D.createDemoData();
+        var st = A.computeLedgerState(demo);
+        assertTrue(st.balanceSheet.isBalanced, 'Demo Balance Sheet must balance: ' + st.balanceSheet.totalAssetsPaise + ' vs ' + st.balanceSheet.totalLiabilitiesEquityPaise);
+        assertTrue(st.trialBalance.isBalanced, 'Demo Trial Balance must balance: ' + st.trialBalance.debitTotalPaise + ' vs ' + st.trialBalance.creditTotalPaise);
+      });
+
+      test('Accounting: Full business cycle with weighted average cost, GST, transfers & party statement', function () {
+        var data = DB.createEmptyData();
+        data.settings.openingCashPaise = 100000; // ₹1,000
+        data.settings.openingBankPaise = 500000; // ₹5,000
+
+        data.parties.push(
+          { id: 'c1', name: 'Cust 1', type: 'customer', openingBalancePaise: 20000, openingType: 'receivable' },
+          { id: 's1', name: 'Sup 1', type: 'supplier', openingBalancePaise: 30000, openingType: 'payable' }
+        );
+        data.items.push({
+          id: 'it1', name: 'Widget', unit: 'Pcs', salePricePaise: 20000, purchasePricePaise: 10000, gstRate: 18, openingStock: 10
+        });
+
+        // 1. Purchase 10 more @ ₹120 (12000 paise) + 18% GST -> avg cost becomes (100000+120000)/20 = 11000
+        var pur = A.calculateInvoiceTotals([
+          { itemId: 'it1', name: 'Widget', qty: 10, ratePaise: 12000, discountPct: 0, gstRate: 18 }
+        ], { isGst: true, gstMode: 'cgst_sgst' });
+        data.vouchers.push({
+          id: 'v1', type: 'purchase', voucherNo: 'PUR-0001', date: '2026-12-01', createdAt: 1,
+          partyId: 's1', isGst: true, gstMode: 'cgst_sgst', lines: pur.lines,
+          subtotalPaise: pur.subtotalPaise, cgstPaise: pur.cgstTotalPaise, sgstPaise: pur.sgstTotalPaise,
+          igstPaise: 0, totalPaise: pur.grandTotalPaise, paidPaise: 41600, paymentMode: 'bank'
+        });
+
+        // 2. Sell 5 @ ₹200 + 18% GST = 118000 paise, receive 50000 cash
+        var sal = A.calculateInvoiceTotals([
+          { itemId: 'it1', name: 'Widget', qty: 5, ratePaise: 20000, discountPct: 0, gstRate: 18 }
+        ], { isGst: true, gstMode: 'cgst_sgst' });
+        data.vouchers.push({
+          id: 'v2', type: 'sale', voucherNo: 'INV-0001', date: '2026-12-02', createdAt: 2,
+          partyId: 'c1', isGst: true, gstMode: 'cgst_sgst', lines: sal.lines,
+          subtotalPaise: sal.subtotalPaise, cgstPaise: sal.cgstTotalPaise, sgstPaise: sal.sgstTotalPaise,
+          igstPaise: 0, totalPaise: sal.grandTotalPaise, paidPaise: 50000, paymentMode: 'cash'
+        });
+
+        // 3. Receipt from c1: ₹200 (20000) via bank
+        data.vouchers.push({
+          id: 'v3', type: 'receipt', voucherNo: 'REC-0001', date: '2026-12-03', createdAt: 3,
+          partyId: 'c1', amountPaise: 20000, paymentMode: 'bank'
+        });
+
+        // 4. Expense ₹150 (15000) via cash
+        data.vouchers.push({
+          id: 'v4', type: 'expense', voucherNo: 'EXP-0001', date: '2026-12-04', createdAt: 4,
+          category: 'Rent', amountPaise: 15000, paymentMode: 'cash'
+        });
+
+        // 5. Transfer ₹300 (30000) cash to bank
+        data.vouchers.push({
+          id: 'v5', type: 'transfer', voucherNo: 'TRF-0001', date: '2026-12-05', createdAt: 5,
+          transferDirection: 'cash_to_bank', amountPaise: 30000
+        });
+
+        var st = A.computeLedgerState(data);
+        assertEq(st.itemMap['it1'].qty, 15);
+        assertEq(st.itemMap['it1'].avgCostPaise, 11000);
+        // COGS = 5 * 11000 = 55000; Sales = 100000; Gross Profit = 45000; Exp = 15000; Net Profit = 30000
+        assertEq(st.allTime.cogsPaise, 55000);
+        assertEq(st.allTime.grossProfitPaise, 45000);
+        assertEq(st.allTime.netProfitPaise, 30000);
+
+        // Cash = 100000 + 50000 - 15000 - 30000 = 105000
+        assertEq(st.cashPaise, 105000);
+        // Bank = 500000 - 41600 + 20000 + 30000 = 508400
+        assertEq(st.bankPaise, 508400);
+        // Cust1 = 20000 + (118000 - 50000) - 20000 = 68000
+        assertEq(st.partyMap['c1'].balancePaise, 68000);
+        // Sup1 = -30000 - (141600 - 41600) = -130000
+        assertEq(st.partyMap['s1'].balancePaise, -130000);
+
+        assertTrue(st.balanceSheet.isBalanced, 'Balance Sheet must balance');
+        assertTrue(st.trialBalance.isBalanced, 'Trial Balance must balance');
+
+        var stmt = A.getPartyStatement(data, 'c1', '2026-12-01', '2026-12-31');
+        assertEq(stmt.closingPaise, 68000);
+        assertEq(stmt.rows.length, 2);
+      });
+
+      test('Accounting: Negative stock followed by restock clears variance cleanly', function () {
+        var data = DB.createEmptyData();
+        data.items.push({
+          id: 'it1', name: 'Cable', unit: 'Mtr', salePricePaise: 5000, purchasePricePaise: 3000, gstRate: 0, openingStock: 0
+        });
+        var sCalc = A.calculateInvoiceTotals([
+          { itemId: 'it1', name: 'Cable', qty: 5, ratePaise: 5000, discountPct: 0, gstRate: 0 }
+        ], { isGst: false });
+        data.vouchers.push({
+          id: 'vs1', type: 'sale', voucherNo: 'INV-0001', date: '2026-12-01', createdAt: 1,
+          partyId: '', isGst: false, lines: sCalc.lines, subtotalPaise: sCalc.subtotalPaise,
+          cgstPaise: 0, sgstPaise: 0, igstPaise: 0, totalPaise: sCalc.grandTotalPaise, paidPaise: sCalc.grandTotalPaise, paymentMode: 'cash'
+        });
+
+        var pCalc = A.calculateInvoiceTotals([
+          { itemId: 'it1', name: 'Cable', qty: 5, ratePaise: 3500, discountPct: 0, gstRate: 0 }
+        ], { isGst: false });
+        data.vouchers.push({
+          id: 'vp1', type: 'purchase', voucherNo: 'PUR-0001', date: '2026-12-02', createdAt: 2,
+          partyId: '', isGst: false, lines: pCalc.lines, subtotalPaise: pCalc.subtotalPaise,
+          cgstPaise: 0, sgstPaise: 0, igstPaise: 0, totalPaise: pCalc.grandTotalPaise, paidPaise: pCalc.grandTotalPaise, paymentMode: 'cash'
+        });
+
+        var st = A.computeLedgerState(data);
+        assertEq(st.itemMap['it1'].qty, 0);
+        assertEq(st.itemMap['it1'].totalValuePaise, 0);
+        // Actual profit = 5*50 - 5*35 = 75 (7500 paise)
+        assertEq(st.allTime.netProfitPaise, 7500);
+        assertTrue(st.balanceSheet.isBalanced, 'Balance Sheet must balance after negative stock restock');
+        assertTrue(st.trialBalance.isBalanced, 'Trial Balance must balance after negative stock restock');
+      });
+
+      test('DB: allocateVoucherNo & validateBackupPayload', function () {
+        var data = DB.createEmptyData();
+        assertEq(DB.allocateVoucherNo(data, 'sale'), 'INV-0001');
+        assertEq(DB.allocateVoucherNo(data, 'sale'), 'INV-0002');
+        assertEq(DB.allocateVoucherNo(data, 'receipt'), 'REC-0001');
+        assertEq(DB.validateBackupPayload(null).ok, false);
+        assertEq(DB.validateBackupPayload(data).ok, true);
+      });
+
+      test('Print: invoice output escapes malicious party names', function () {
+        var demo = D.createDemoData();
+        demo.parties[0].name = '<img src=x onerror=alert(1)>';
+        var html = P.buildInvoicePrintHtml(demo.vouchers[1], demo);
+        assertTrue(html.indexOf('<img src=x') === -1, 'Raw HTML injection must not appear in print HTML');
+        assertTrue(html.indexOf('&lt;img src=x') !== -1, 'Escaped string should appear');
+      });
+
+      test('Pro: Custom Ledgers, Journal, Cost Centres & Balance Sheet/Trial Balance invariants', function () {
+        var data = DB.createEmptyData();
+        data.settings.openingCashPaise = 20000;
+        data.costCentres.push({ id: 'cc1', name: 'Branch A' });
+        data.ledgers.push(
+          { id: 'l_furn', name: 'Furniture', groupId: 'grp_fixed_assets', openingBalancePaise: 50000, openingDrCr: 'dr' },
+          { id: 'l_loan', name: 'Bank Loan', groupId: 'grp_loans', openingBalancePaise: 30000, openingDrCr: 'cr' },
+          { id: 'l_comm', name: 'Commission Income', groupId: 'grp_indirect_inc', openingBalancePaise: 0, openingDrCr: 'cr' },
+          { id: 'l_hdfc', name: 'HDFC Bank', groupId: 'grp_bank', openingBalancePaise: 10000, openingDrCr: 'dr' }
+        );
+        data.vouchers.push({
+          id: 'vj1', type: 'journal', voucherNo: 'JRN-0001', date: '2026-12-10', createdAt: 1,
+          note: 'Commission into HDFC + loan repayment',
+          lines: [
+            { targetType: 'ledger', ledgerId: 'l_hdfc', drCr: 'dr', amountPaise: 15000 },
+            { targetType: 'ledger', ledgerId: 'l_comm', drCr: 'cr', amountPaise: 15000, costCentreId: 'cc1' }
+          ]
+        });
+        data.vouchers.push({
+          id: 'vj2', type: 'journal', voucherNo: 'JRN-0002', date: '2026-12-11', createdAt: 2,
+          note: 'Partial loan repayment from HDFC',
+          lines: [
+            { targetType: 'ledger', ledgerId: 'l_loan', drCr: 'dr', amountPaise: 5000 },
+            { targetType: 'ledger', ledgerId: 'l_hdfc', drCr: 'cr', amountPaise: 5000 }
+          ]
+        });
+
+        var st = A.computeLedgerState(data);
+        assertEq(st.ledgerMap['l_hdfc'].balancePaise, 20000); // 10000 + 15000 - 5000
+        assertEq(st.ledgerMap['l_loan'].balancePaise, -25000); // -30000 + 5000
+        assertEq(st.allTime.netProfitPaise, 15000);
+        assertTrue(st.balanceSheet.isBalanced, 'Pro Balance Sheet must balance');
+        assertTrue(st.trialBalance.isBalanced, 'Pro Trial Balance must balance');
+
+        var cc1 = st.costCentreSummaries.find(function (c) { return c.costCentre.id === 'cc1'; });
+        assertEq(cc1.incomePaise, 15000);
+
+        var lStmt = A.getLedgerStatement(data, 'l_hdfc', '2026-12-01', '2026-12-31');
+        assertEq(lStmt.closingPaise, 20000);
+      });
+
+      test('Pro: Credit Note (Sales Return) & Debit Note (Purchase Return) keep books & stock balanced', function () {
+        var data = DB.createEmptyData();
+        data.parties.push(
+          { id: 'c1', name: 'Buyer', type: 'customer', openingBalancePaise: 0, openingType: 'receivable' },
+          { id: 's1', name: 'Seller', type: 'supplier', openingBalancePaise: 0, openingType: 'payable' }
+        );
+        data.items.push({
+          id: 'it1', name: 'Bulb', unit: 'Pcs', salePricePaise: 15000, purchasePricePaise: 10000, gstRate: 18, openingStock: 10
+        });
+
+        var sal = A.calculateInvoiceTotals([
+          { itemId: 'it1', name: 'Bulb', qty: 4, ratePaise: 15000, discountPct: 0, gstRate: 18 }
+        ], { isGst: true, gstMode: 'cgst_sgst' });
+        data.vouchers.push({
+          id: 'vs1', type: 'sale', voucherNo: 'INV-0001', date: '2026-12-01', createdAt: 1,
+          partyId: 'c1', isGst: true, gstMode: 'cgst_sgst', lines: sal.lines,
+          subtotalPaise: sal.subtotalPaise, cgstPaise: sal.cgstTotalPaise, sgstPaise: sal.sgstTotalPaise,
+          igstPaise: 0, totalPaise: sal.grandTotalPaise, paidPaise: 0, paymentMode: 'cash'
+        });
+
+        // Return 1 bulb via Credit Note against INV-0001
+        var cn = A.calculateInvoiceTotals([
+          { itemId: 'it1', name: 'Bulb', qty: 1, ratePaise: 15000, discountPct: 0, gstRate: 18 }
+        ], { isGst: true, gstMode: 'cgst_sgst' });
+        data.vouchers.push({
+          id: 'vcn1', type: 'credit_note', voucherNo: 'CN-0001', date: '2026-12-02', createdAt: 2,
+          partyId: 'c1', againstVoucherId: 'vs1', isGst: true, gstMode: 'cgst_sgst', lines: cn.lines,
+          subtotalPaise: cn.subtotalPaise, cgstPaise: cn.cgstTotalPaise, sgstPaise: cn.sgstTotalPaise,
+          igstPaise: 0, totalPaise: cn.grandTotalPaise, paidPaise: 0, paymentMode: 'cash'
+        });
+
+        // Purchase 5 bulbs @ 100 then return 2 @ 110 via Debit Note (tests price variance!)
+        var pur = A.calculateInvoiceTotals([
+          { itemId: 'it1', name: 'Bulb', qty: 5, ratePaise: 10000, discountPct: 0, gstRate: 18 }
+        ], { isGst: true, gstMode: 'cgst_sgst' });
+        data.vouchers.push({
+          id: 'vp1', type: 'purchase', voucherNo: 'PUR-0001', date: '2026-12-03', createdAt: 3,
+          partyId: 's1', isGst: true, gstMode: 'cgst_sgst', lines: pur.lines,
+          subtotalPaise: pur.subtotalPaise, cgstPaise: pur.cgstTotalPaise, sgstPaise: pur.sgstTotalPaise,
+          igstPaise: 0, totalPaise: pur.grandTotalPaise, paidPaise: 0, paymentMode: 'cash'
+        });
+
+        var dn = A.calculateInvoiceTotals([
+          { itemId: 'it1', name: 'Bulb', qty: 2, ratePaise: 11000, discountPct: 0, gstRate: 18 }
+        ], { isGst: true, gstMode: 'cgst_sgst' });
+        data.vouchers.push({
+          id: 'vdn1', type: 'debit_note', voucherNo: 'DN-0001', date: '2026-12-04', createdAt: 4,
+          partyId: 's1', againstVoucherId: 'vp1', isGst: true, gstMode: 'cgst_sgst', lines: dn.lines,
+          subtotalPaise: dn.subtotalPaise, cgstPaise: dn.cgstTotalPaise, sgstPaise: dn.sgstTotalPaise,
+          igstPaise: 0, totalPaise: dn.grandTotalPaise, paidPaise: 0, paymentMode: 'cash'
+        });
+
+        var st = A.computeLedgerState(data);
+        // Stock: 10 - 4 + 1 + 5 - 2 = 10
+        assertEq(st.itemMap['it1'].qty, 10);
+        // Net sales: 3 * 15000 = 45000; Net COGS: 3 * 10000 = 30000; Variance gain from returning 2 @ 110 vs cost 100 = +2000
+        assertEq(st.allTime.salesPaise, 45000);
+        assertEq(st.allTime.netProfitPaise, 15000 + 2000);
+        assertTrue(st.balanceSheet.isBalanced, 'Balance Sheet must balance after Credit/Debit Notes');
+        assertTrue(st.trialBalance.isBalanced, 'Trial Balance must balance after Credit/Debit Notes');
+
+        var aging = A.computeBillAging(data, '2026-12-31');
+        assertEq(aging.receivables[0].pendingPaise, sal.grandTotalPaise - cn.grandTotalPaise);
+        assertEq(aging.payables[0].pendingPaise, pur.grandTotalPaise - dn.grandTotalPaise);
+      });
+
+      test('Pro: Bank Reconciliation (BRS), Bill Aging Buckets & Tally XML export', function () {
+        var demo = D.createDemoData();
+        var brs = A.getBankReconciliationState(demo, 'led_bank');
+        assertEq(
+          brs.bankStatementBalancePaise,
+          brs.bookBalancePaise - brs.unreconciledDepositsPaise + brs.unreconciledWithdrawalsPaise
+        );
+
+        var brsHdfc = A.getBankReconciliationState(demo, 'led_hdfc');
+        assertEq(brsHdfc.bookBalancePaise, U.toPaise(35000 + 1500));
+
+        var aging = A.computeBillAging(demo, U.addDaysISO(U.todayISO(), 95));
+        assertTrue(aging.receivables.length > 0);
+        assertTrue(aging.recBuckets['90_plus'] > 0);
+
+        var xml = A.buildTallyXml(demo);
+        assertTrue(xml.indexOf('<ENVELOPE>') === 0 || xml.indexOf('<ENVELOPE>') !== -1);
+        assertTrue(xml.indexOf('VCHTYPE="Journal"') !== -1);
+        assertTrue(xml.indexOf('<ALLLEDGERENTRIES.LIST>') !== -1, 'Journal XML must include ledger entries');
+      });
+
+      test('Utils: CSV parser handles quoted Indian numbers and ignores dates/UTR refs', function () {
+        var cells = U.parseCSVLine('27/12/2026,"NEFT-9876543210","10,500.50","1,28,500.00"');
+        assertEq(cells.length, 4);
+        assertEq(U.parseCSVAmountPaise(cells[0]), 0, 'Date must be ignored');
+        assertEq(U.parseCSVAmountPaise('9876543210'), 0, 'Long UTR ref must be ignored');
+        assertEq(U.parseCSVAmountPaise(cells[2]), 1050050);
+      });
+
+      test('Pro: BRS composite keys isolate Primary Bank vs Custom Bank on shared Journal', function () {
+        var data = DB.createEmptyData();
+        data.ledgers.push({ id: 'l_hdfc', name: 'HDFC', groupId: 'grp_bank', openingBalancePaise: 0, openingDrCr: 'dr' });
+        data.vouchers.push({
+          id: 'vj_tr', type: 'journal', voucherNo: 'JRN-0001', date: '2026-12-20', createdAt: 1,
+          amountPaise: 50000,
+          lines: [
+            { targetType: 'ledger', ledgerId: 'l_hdfc', drCr: 'dr', amountPaise: 50000 },
+            { targetType: 'ledger', ledgerId: 'led_bank', drCr: 'cr', amountPaise: 50000 }
+          ]
+        });
+        data.bankReconciliations['vj_tr:led_bank'] = '2026-12-21';
+
+        var brsPrimary = A.getBankReconciliationState(data, 'led_bank');
+        var brsHdfc = A.getBankReconciliationState(data, 'l_hdfc');
+        assertEq(brsPrimary.unreconciledWithdrawalsPaise, 0, 'Primary bank should be reconciled');
+        assertEq(brsHdfc.unreconciledDepositsPaise, 50000, 'HDFC should remain unreconciled independently');
+      });
+
+      test('Pro: Ratios include custom Current Assets/Liabilities & DB sanitizes malformed records', function () {
+        var data = DB.createEmptyData();
+        data.settings.openingCashPaise = 100000;
+        data.ledgers.push(
+          { id: 'l_dep', name: 'Security Deposit', groupId: 'grp_current_assets', openingBalancePaise: 50000, openingDrCr: 'dr' },
+          { id: 'l_tax', name: 'TDS Payable', groupId: 'grp_duties', openingBalancePaise: 30000, openingDrCr: 'cr' }
+        );
+        var st = A.computeLedgerState(data);
+        // Working capital = (100000 + 50000) - 30000 = 120000
+        assertEq(st.ratios.workingCapitalPaise, 120000);
+        assertEq(st.ratios.currentRatio, 5);
+
+        var dirty = {
+          settings: { businessName: '  ', invoicePrefix: '   ' },
+          parties: [null, { id: '', name: 'Bad' }, { id: 'p1', name: 'Valid Party' }],
+          items: [null, { id: 'i1', name: 'Valid Item' }],
+          vouchers: [{ id: 'v1' }, { id: 'v2', type: 'expense' }]
+        };
+        var clean = DB.normalizeData(dirty);
+        assertEq(clean.settings.businessName, 'My Business');
+        assertEq(clean.settings.invoicePrefix, 'INV-');
+        assertEq(clean.parties.length, 1);
+        assertEq(clean.items.length, 1);
+        assertEq(clean.vouchers.length, 1);
+      });
+
+      test('Print: Walk-in invoice shows fully paid & Credit Note shows Against Bill ref', function () {
+        var demo = D.createDemoData();
+        var walkInSale = Object.assign({}, demo.vouchers[7], { paidPaise: 0 });
+        var htmlWalk = P.buildInvoicePrintHtml(walkInSale, demo);
+        assertTrue(htmlWalk.indexOf('Balance Due: <strong>₹ 0.00</strong>') !== -1, 'Walk-in bill must display 0 balance due');
+
+        var cn = Object.assign({}, demo.vouchers[1], {
+          id: 'v_cn_test', type: 'credit_note', voucherNo: 'CN-0001', againstVoucherId: demo.vouchers[1].id
+        });
+        var htmlCn = P.buildInvoicePrintHtml(cn, demo);
+        assertTrue(htmlCn.indexOf('Against Bill:') !== -1 && htmlCn.indexOf('INV-0001') !== -1);
+      });
+
+      test('Utils & DB: Expanded unit catalog (Kg, Ltr, etc.) & customUnits normalization', function () {
+        assertTrue(Array.isArray(U.UNIT_CATALOG) && U.UNIT_CATALOG.length >= 40, 'Unit catalog must have 40+ units');
+        var requiredUnits = ['Pcs', 'Kg', 'Gm', 'Quintal', 'Ton', 'Ltr', 'Ml', 'Box', 'Bag', 'Bottle', 'Dozen', 'Sq.Ft'];
+        requiredUnits.forEach(function (u) {
+          assertTrue(U.UNIT_OPTIONS.indexOf(u) !== -1, 'Missing unit option: ' + u);
+        });
+
+        var dirty = {
+          settings: {
+            businessName: 'Patel Kirana',
+            ownerName: 'Mahesh Patel',
+            bankName: 'SBI Bank',
+            bankAccountNo: '9988776655',
+            bankIfsc: 'SBIN0001234',
+            upiId: 'patel@okaxis'
+          },
+          customUnits: ['  Katta ', '', '   ', 'Crate']
+        };
+        var clean = DB.normalizeData(dirty);
+        assertEq(clean.settings.ownerName, 'Mahesh Patel');
+        assertEq(clean.settings.bankName, 'SBI Bank');
+        assertEq(clean.settings.upiId, 'patel@okaxis');
+        assertEq(clean.customUnits.length, 2);
+        assertEq(clean.customUnits[0], 'Katta');
+        assertEq(clean.customUnits[1], 'Crate');
+      });
+
+      test('Print: Invoice renders Seller owner/bank/UPI & Walk-in Buyer details safely escaped', function () {
+        var data = DB.createEmptyData();
+        data.settings.businessName = 'Gupta General Store';
+        data.settings.ownerName = 'Ramesh <Prop>';
+        data.settings.phone = '9811122233';
+        data.settings.address = 'Station Road, Pune';
+        data.settings.state = 'Maharashtra';
+        data.settings.bankName = 'HDFC Bank';
+        data.settings.bankAccountNo = '1234567890';
+        data.settings.bankIfsc = 'HDFC0000123';
+        data.settings.upiId = 'gupta@okhdfc';
+
+        var voucher = {
+          id: 'v_wb_1',
+          type: 'sale',
+          voucherNo: 'INV-0099',
+          date: '2026-12-27',
+          partyId: '',
+          walkInName: 'Mohan <Kirana>',
+          walkInPhone: '9876543210',
+          walkInAddress: 'MG Road, Nashik',
+          walkInState: 'Maharashtra',
+          walkInGstin: '27ABCDE1234F1Z5',
+          isGst: true,
+          gstMode: 'cgst_sgst',
+          paymentMode: 'bank',
+          subtotalPaise: 50000,
+          cgstPaise: 1250,
+          sgstPaise: 1250,
+          igstPaise: 0,
+          totalPaise: 52500,
+          paidPaise: 52500,
+          lines: [
+            { name: 'Toor Dal', hsn: '0713', qty: 5, unit: 'Kg', ratePaise: 8000, discountPct: 0, gstRate: 5, taxPaise: 2000, lineTotalPaise: 42000 },
+            { name: 'Mustard Oil', hsn: '1514', qty: 1, unit: 'Ltr', ratePaise: 10000, discountPct: 0, gstRate: 5, taxPaise: 500, lineTotalPaise: 10500 }
+          ]
+        };
+
+        var html = P.buildInvoicePrintHtml(voucher, data);
+        assertTrue(html.indexOf('Prop. / Contact: Ramesh &lt;Prop&gt;') !== -1, 'Escaped seller owner missing');
+        assertTrue(html.indexOf('<Prop>') === -1 && html.indexOf('<Kirana>') === -1, 'Raw angle brackets must be escaped');
+        assertTrue(html.indexOf('Bank / Payment Details:') !== -1 && html.indexOf('HDFC Bank') !== -1);
+        assertTrue(html.indexOf('A/C: 1234567890') !== -1 && html.indexOf('IFSC: HDFC0000123') !== -1 && html.indexOf('UPI: gupta@okhdfc') !== -1);
+        assertTrue(html.indexOf('Mohan &lt;Kirana&gt;') !== -1 && html.indexOf('Mobile: 9876543210') !== -1);
+        assertTrue(html.indexOf('MG Road, Nashik') !== -1 && html.indexOf('State: Maharashtra') !== -1 && html.indexOf('27ABCDE1234F1Z5') !== -1);
+        assertTrue(html.indexOf('5 Kg') !== -1 && html.indexOf('1 Ltr') !== -1);
+      });
+
+      test('Utils & DB: Canonical unit deduplication & CSV formula-injection guard', function () {
+        assertEq(U.canonicalUnit(' kg '), 'Kg');
+        assertEq(U.canonicalUnit('LTR'), 'Ltr');
+        assertEq(U.canonicalUnit('  Crate  '), 'Crate');
+
+        var clean = DB.normalizeData({ customUnits: ['kg', 'Crate', 'crate', 'Pouch', '  '] });
+        assertEq(clean.customUnits.length, 2);
+        assertEq(clean.customUnits[0], 'Crate');
+        assertEq(clean.customUnits[1], 'Pouch');
+
+        assertEq(U.csvCell('=SUM(A1)'), "'=SUM(A1)");
+        assertEq(U.csvCell('@cmd'), "'@cmd");
+        assertEq(U.csvCell('-500.00'), '-500.00');
+        assertEq(U.csvCell('+1+2'), "'+1+2");
+      });
+
+      test('Accounting & Print: Walk-in bank matches BRS/Ledger Statement & Statement Print includes GSTIN/Owner', function () {
+        var data = DB.createEmptyData();
+        data.settings.businessName = 'Kiran Store';
+        data.settings.ownerName = 'Kiran <Owner>';
+        data.settings.state = 'Gujarat';
+        data.settings.gstin = '24ABCDE1234F1Z5';
+        data.parties.push({ id: 'p1', name: 'Meera Traders', type: 'customer', state: 'Gujarat', gstin: '24MEERA1234F1Z1', openingBalancePaise: 0, openingType: 'receivable' });
+        data.vouchers.push({
+          id: 'vw_bank', type: 'sale', voucherNo: 'INV-0001', date: '2026-12-27', createdAt: 1,
+          partyId: '', walkInName: 'Walk-in UPI', paymentMode: 'bank', bankLedgerId: 'led_bank',
+          subtotalPaise: 50000, cgstPaise: 0, sgstPaise: 0, igstPaise: 0, totalPaise: 50000, paidPaise: 0,
+          lines: [{ itemId: '', name: 'Rice', unit: 'Kg', qty: 10, ratePaise: 5000, taxablePaise: 50000, lineTotalPaise: 50000 }]
+        });
+        var st = A.computeLedgerState(data);
+        var brs = A.getBankReconciliationState(data, 'led_bank');
+        var lStmt = A.getLedgerStatement(data, 'led_bank');
+        assertEq(st.bankPaise, 50000);
+        assertEq(brs.bookBalancePaise, 50000);
+        assertEq(lStmt.closingPaise, 50000);
+
+        var pStmt = A.getPartyStatement(data, 'p1');
+        var sHtml = P.buildStatementPrintHtml(pStmt, data, '2026-04-01', '2026-12-31');
+        assertTrue(sHtml.indexOf('Prop. / Contact: Kiran &lt;Owner&gt;') !== -1);
+        assertTrue(sHtml.indexOf('24ABCDE1234F1Z5') !== -1);
+        assertTrue(sHtml.indexOf('24MEERA1234F1Z1') !== -1);
+      });
+
+      var sumEl = document.getElementById('summary');
+      sumEl.textContent = 'Total: ' + (passed + failed) + ' | Passed: ' + passed + ' | Failed: ' + failed;
+      sumEl.className = failed === 0 ? 'pass' : 'fail';
+      sumEl.setAttribute('data-status', failed === 0 ? 'ALL_PASS' : 'HAS_FAILURES');
+
+      var idbLog = document.createElement('pre');
+      idbLog.id = 'idbLog';
+      idbLog.textContent = 'Checking DB.saveData() + DB.loadData()... ';
+      document.body.appendChild(idbLog);
+      var timer = setTimeout(function () {
+        idbLog.textContent += 'TIMED OUT waiting for DB roundtrip!';
+      }, 2000);
+      var demoToSave = D.createDemoData();
+      DB.saveData(demoToSave).then(function () {
+        return DB.loadData();
+      }).then(function (loaded) {
+        clearTimeout(timer);
+        if (loaded.settings.businessName === demoToSave.settings.businessName &&
+            loaded.vouchers.length === demoToSave.vouchers.length &&
+            loaded.parties.length === demoToSave.parties.length) {
+          idbLog.textContent += 'ROUNDTRIP_PASS! business=' + loaded.settings.businessName + ', vouchers=' + loaded.vouchers.length;
+        } else {
+          idbLog.textContent += 'ROUNDTRIP_MISMATCH!';
+        }
+      }).catch(function (err) {
+        clearTimeout(timer);
+        idbLog.textContent += 'REJECTED: ' + (err && err.message ? err.message : err);
+      });
+    })();
+  </script>
+</body>
+</html>
